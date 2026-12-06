@@ -35,12 +35,15 @@ def test_resolve_worker_model_and_effort_exact_and_aliases():
     assert resolve_worker_model_and_effort("gemini-3.8-flash-medium") == ("gemini-3.8-flash-medium", "medium")
     assert resolve_worker_model_and_effort("claude-opus-5-5-high") == ("claude-opus-5-5-high", "high")
     assert resolve_worker_model_and_effort("gemini-4-argon-low") == ("gemini-4-argon-low", "low")
+    assert resolve_worker_model_and_effort("gemini-4-hydrogen-medium") == ("gemini-4-hydrogen-medium", "medium")
     assert resolve_worker_model_and_effort("gpt-oss-120b-medium") == ("gpt-oss-120b-medium", "medium")
 
     # Natural language aliases
     assert resolve_worker_model_and_effort("sonnet high") == ("claude-sonnet-5-5-high", "high")
     assert resolve_worker_model_and_effort("Claude Opus Medium") == ("claude-opus-5-5-medium", "medium")
     assert resolve_worker_model_and_effort("gemini 4 argon high") == ("gemini-4-argon-high", "high")
+    assert resolve_worker_model_and_effort("gemini 4 hydrogen medium") == ("gemini-4-hydrogen-medium", "medium")
+    assert resolve_worker_model_and_effort("hydrogen") == ("gemini-4-hydrogen-medium", "medium")
     assert resolve_worker_model_and_effort("flash low") == ("gemini-3.8-flash-low", "low")
     assert resolve_worker_model_and_effort("gpt 120b") == ("gpt-oss-120b-medium", "medium")
 
@@ -57,12 +60,13 @@ async def test_manage_worker_model_lifecycle():
     """Verify status, list, set, unauthorized rejection, and reset via manage_worker_model tool."""
     # 1. Default status
     status_res = await manage_worker_model.ainvoke({"action": "status", "user_id": "fsirio"})
-    assert "gemini-3.8-flash-medium" in status_res
+    assert "gemini-4-hydrogen-medium" in status_res
 
     # 2. List models
     list_res = await manage_worker_model.ainvoke({"action": "list", "user_id": "fsirio"})
     assert "claude-sonnet-5-5-high" in list_res
     assert "gemini-4-argon-medium" in list_res
+    assert "gemini-4-hydrogen-medium" in list_res
 
     # 3. Unauthorized user cannot change model
     unauth_res = await manage_worker_model.ainvoke(

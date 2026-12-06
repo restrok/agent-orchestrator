@@ -942,11 +942,15 @@ async def cancel_scheduled_task(job_id: str) -> str:
 
 # --- Multi-Worker Execution Logic & Model Configuration ---
 
-DEFAULT_WORKER_MODEL = os.getenv("DEFAULT_WORKER_MODEL", "gemini-3.8-flash-medium")
+DEFAULT_WORKER_MODEL = os.getenv("DEFAULT_WORKER_MODEL", "gemini-4-hydrogen-medium")
 DEFAULT_WORKER_EFFORT = os.getenv("DEFAULT_WORKER_EFFORT", "medium")
 VALID_WORKER_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 WORKER_MODEL_CATALOG: dict[str, dict[str, str]] = {
+    "gemini-4-hydrogen-low": {"label": "Gemini 4 Hydrogen (Low)", "default_effort": "low"},
+    "gemini-4-hydrogen-medium": {"label": "Gemini 4 Hydrogen (Medium)", "default_effort": "medium"},
+    "gemini-4-hydrogen-high": {"label": "Gemini 4 Hydrogen (High)", "default_effort": "high"},
+    "gemini-4-hydrogen-xhigh": {"label": "Gemini 4 Hydrogen (XHigh)", "default_effort": "xhigh"},
     "gemini-4-argon-low": {"label": "Gemini 4 Argon (Low)", "default_effort": "low"},
     "gemini-4-argon-medium": {"label": "Gemini 4 Argon (Medium)", "default_effort": "medium"},
     "gemini-4-argon-high": {"label": "Gemini 4 Argon (High)", "default_effort": "high"},
@@ -995,6 +999,11 @@ def resolve_worker_model_and_effort(
     eff_suffix = inferred_effort if inferred_effort in ("low", "medium", "high") else "medium"
 
     # 3. Mapeo por familia de modelo
+    if "hydrogen" in q:
+        h_suffix = "xhigh" if "xhigh" in q else eff_suffix
+        model_id = f"gemini-4-hydrogen-{h_suffix}"
+        return model_id, (explicit_effort or h_suffix)
+
     if any(k in q for k in ("argon", "gemini 4", "gemini-4")):
         model_id = f"gemini-4-argon-{eff_suffix}"
         return model_id, (explicit_effort or eff_suffix)
@@ -1406,7 +1415,7 @@ async def manage_worker_model(
     - action='status': Muestra el modelo y effort actualmente configurados como predeterminados.
     - action='list': Lista el catálogo completo de modelos soportados por `agy` y cuál está activo.
     - action='set': Cambia de forma persistente el modelo predeterminado del Worker (acepta nombres exactos o alias como 'sonnet high', 'opus medium', 'gemini 4 argon', 'flash medium').
-    - action='reset': Restaura el modelo predeterminado a `gemini-3.8-flash-medium` (effort `medium`)."""
+    - action='reset': Restaura el modelo predeterminado a `gemini-4-hydrogen-medium` (effort `medium`)."""
     act = (action or "status").strip().lower()
     current_model, current_effort = get_active_worker_config()
     current_label = WORKER_MODEL_CATALOG.get(current_model, {}).get("label", current_model)
@@ -1703,8 +1712,15 @@ async def supervisor_node(state: AgentState):
     llm_with_tools = llm.bind_tools(tools)
     messages_to_send = [system_prompt] + state["messages"]
 
-    response = await llm_with_tools.ainvoke(messages_to_send)
-    return {"messages": [response], "loop_count": current_loops + 1}
+    try:
+        response = await llm_with_tools.ainvoke(messages_to_send)
+        return {"messages": [response], "loop_count": current_loops + 1}
+    except Exception as e:
+        logger.error(f"Error invoking LLM in supervisor_node: {e}", exc_info=True)
+        provider = os.getenv("LLM_PROVIDER", "ollama").lower()
+        active_model = os.getenv("LLM_MODEL", model_name)
+        err_msg = f"❌ **Error en el modelo LLM ({provider} / {active_model}):**\n\n`{str(e)}`"
+        return {"messages": [AIMessage(content=err_msg)], "loop_count": current_loops + 1}
 
 
 def should_continue(state: AgentState):
@@ -2619,11 +2635,15 @@ async def chat_stream(
                 "loop_count": 0,
             }
 
+            graph_error = None
+
             async def run_graph():
+                nonlocal graph_error
                 try:
                     await target_graph.ainvoke(state, config=config)
                 except Exception as e:
-                    logger.error(f"Error executing LangGraph: {e}")
+                    logger.error(f"Error executing LangGraph: {e}", exc_info=True)
+                    graph_error = str(e)
                 finally:
                     await status_queue.put(None)
 
@@ -2643,22 +2663,34 @@ async def chat_stream(
             await graph_task
             ACTIVE_STATUS_QUEUES.pop(str(thread_id), None)
 
-            final_state = await target_graph.aget_state(config)
-            final_msg_obj = final_state.values["messages"][-1]
-
-            if isinstance(final_msg_obj.content, list):
-                parts = []
-                for c in final_msg_obj.content:
-                    if isinstance(c, dict):
-                        if "text" in c:
-                            parts.append(c["text"])
-                    else:
-                        parts.append(str(c))
-                final_message = "".join(parts).strip()
+            if graph_error:
+                provider = os.getenv("LLM_PROVIDER", "ollama")
+                active_model = os.getenv("LLM_MODEL", "deepseek-v4.1-flash")
+                final_message = f"❌ **Error en el agente ({provider} / {active_model}):**\n\n`{graph_error}`"
+                detected_intent = None
             else:
-                final_message = str(final_msg_obj.content)
+                final_state = await target_graph.aget_state(config)
+                messages = final_state.values.get("messages", []) if hasattr(final_state, "values") else []
+                ai_messages = [m for m in messages if isinstance(m, AIMessage)]
+                if ai_messages:
+                    final_msg_obj = ai_messages[-1]
+                    if isinstance(final_msg_obj.content, list):
+                        parts = []
+                        for c in final_msg_obj.content:
+                            if isinstance(c, dict):
+                                if "text" in c:
+                                    parts.append(c["text"])
+                            else:
+                                parts.append(str(c))
+                        final_message = "".join(parts).strip()
+                    else:
+                        final_message = str(final_msg_obj.content)
+                else:
+                    provider = os.getenv("LLM_PROVIDER", "ollama")
+                    active_model = os.getenv("LLM_MODEL", "deepseek-v4.1-flash")
+                    final_message = f"❌ **El agente ({provider} / {active_model}) no generó una respuesta.**"
 
-            detected_intent = final_state.values.get("intent") if hasattr(final_state, "values") else None
+                detected_intent = final_state.values.get("intent") if hasattr(final_state, "values") else None
             insert_chat_message(
                 thread_id=str(thread_id),
                 user_id=str(x_user_id),
